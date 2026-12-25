@@ -24,9 +24,9 @@ from .interpreter import ANTHROPIC, interpret, resolve_llm
 from .places import default_places_file, load_places, make_pose
 
 
-def _bt_navigator_state(nav, timeout=2.0):
-    """bt_navigator のライフサイクル状態を返す。Nav2 が動いていなければ None."""
-    client = nav.create_client(GetState, 'bt_navigator/get_state')
+def _node_state(nav, node, timeout=2.0):
+    """ノードのライフサイクル状態を返す。動いていなければ None、返事がなければ unknown."""
+    client = nav.create_client(GetState, f'{node}/get_state')
     try:
         if not client.wait_for_service(timeout_sec=timeout):
             return None
@@ -36,6 +36,33 @@ def _bt_navigator_state(nav, timeout=2.0):
         return result.current_state.label if result else 'unknown'
     finally:
         nav.destroy_client(client)
+
+
+def _set_initial_pose(nav, pose, timeout=90.0):
+    """初期位置を、位置推定(AMCL)に届いたと確認できるまで送る.
+
+    起動の直後は、送った初期位置や状態の問い合わせの返事が失われることがある。
+    1回ごとに時間を区切り、届くまでやり直す。
+    """
+    deadline = time.monotonic() + timeout
+    state = None
+    while time.monotonic() < deadline:
+        state = _node_state(nav, 'amcl')
+        if state != 'active':
+            time.sleep(1.0)
+            continue
+        nav.setInitialPose(pose)
+        resend = time.monotonic() + 3.0
+        while time.monotonic() < resend:
+            rclpy.spin_once(nav, timeout_sec=0.2)
+            if nav.initial_pose_received:
+                return True
+    if state is None:
+        print('Nav2 が見つかりません。先にシミュレーションを起動してください。')
+    else:
+        print(f'初期位置を設定できませんでした(位置推定の状態: {state})。'
+              'シミュレーションごと起動し直してください。')
+    return False
 
 
 def _manage_navigation(nav, command, timeout=120.0):
@@ -64,7 +91,7 @@ def _wait_navigation_active(nav, patience=20.0):
     deadline = time.monotonic() + patience
     state = None
     while time.monotonic() < deadline:
-        state = _bt_navigator_state(nav)
+        state = _node_state(nav, 'bt_navigator')
         if state == 'active':
             return True
         time.sleep(1.0)
@@ -77,7 +104,7 @@ def _wait_navigation_active(nav, patience=20.0):
         print('ナビゲーションを起動できませんでした。シミュレーションごと起動し直してください。')
         return False
     for _ in range(30):
-        if _bt_navigator_state(nav) == 'active':
+        if _node_state(nav, 'bt_navigator') == 'active':
             return True
         time.sleep(1.0)
     print('ナビゲーションが有効になりません。シミュレーションごと起動し直してください。')
@@ -146,11 +173,13 @@ def main():
 
     if nav.get_parameter('set_initial_pose').value:
         ip = cfg.get('initial_pose', {'x': 0.0, 'y': 0.0, 'yaw_deg': 0.0})
-        nav.setInitialPose(make_pose(ip['x'], ip['y'], ip.get('yaw_deg', 0.0),
-                                     cfg.get('frame_id', 'map'),
-                                     nav.get_clock().now().to_msg()))
-        print('初期位置を設定し、位置推定の起動を待っています...')
-        nav.waitUntilNav2Active(navigator='amcl')  # ここでは位置推定(AMCL)だけを待つ
+        pose = make_pose(ip['x'], ip['y'], ip.get('yaw_deg', 0.0),
+                         cfg.get('frame_id', 'map'), nav.get_clock().now().to_msg())
+        print('位置推定の起動を待ち、初期位置を設定しています...')
+        if not _set_initial_pose(nav, pose):
+            nav.destroy_node()
+            rclpy.shutdown()
+            return
     else:
         print('初期位置は設定済みとして扱います。')
     print('ナビゲーションの起動を待っています...')
