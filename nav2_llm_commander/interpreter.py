@@ -82,6 +82,16 @@ _RE_GROUP = re.compile(r'(奇数|偶数|全部|全て|すべて)(?:番号?)?の?
 _RE_ROUND_TRIP = re.compile(_NUM + r'往復')
 _RE_LAP = re.compile(_NUM + r'周')
 _RE_NEGATIVE = re.compile(r'(?:行か|寄ら|通ら)(?:ず|ない|なく)|避けて|除いて|以外')
+# 登録されていない行き先を見つけるための形。「倉庫に寄って」「台所へ」「倉庫と北側」など
+_WORD = r'[々〆一-龥ァ-ヶーa-z0-9]+'
+_RE_TO = re.compile(r'へ(?![んや])')
+_RE_NI = re.compile(r'(?:に(?=寄|立ち寄|行|向|戻|帰|移動|来|いっ|いく|よっ|よる|もど|むか|かえ)|まで)')
+_RE_AND = re.compile(r'(?:と|や|、)')
+_RE_VAGUE_END = re.compile(r'の?(?:方向|方|ほう|近く|付近|辺り|あたり|場所|所|ところ|位置)$')
+_RE_DIAGONAL = re.compile(r'[東西][南北]|[南北][東西]')
+# 行き先ではない言葉(「番号順に行って」「最後に戻って」など)
+_NOT_PLACES = re.compile(r'(?:.*順|順番|順序|先|次|最初|最後|一気|直接|交互|慎重|安全|同時|一緒|連続|今度|'
+                         r'今|今日|絶対|了解|承知|完了|到着|出発|帰|戻|行|.*回|.*周|.*往復|.*度|.*番目)')
 _AROUND_ORDER = ('west', 'north', 'east', 'south', 'west')
 
 
@@ -131,12 +141,53 @@ def _find_stops(text, places, defaults):
     return stops
 
 
+def _unknown_word(text, stops):
+    """登録されていない行き先らしい言葉を1つ返す。なければ None.
+
+    簡易な解釈は知っている名前を拾うだけなので、知らない言葉を読み飛ばすと、
+    指示の一部だけで走り出してしまう。それを避けるために調べる。
+    """
+    ends = {s[1] for s in stops}
+    starts = {s[0] for s in stops}
+
+    def word_before(pos):
+        m = re.search(_WORD + '$', text[:pos])
+        return m.group() if m else ''
+
+    def known(pos):
+        if pos in ends:
+            return True
+        m = _RE_VAGUE_END.search(text[:pos])  # 「北側の方へ」は北側とみなす
+        return bool(m) and m.start() in ends
+
+    diagonal = _RE_DIAGONAL.search(text.replace('東西南北', '    '))
+    if diagonal:  # 「北東」を「北」と「東」に分けて走らない
+        return diagonal.group()
+    for m in _RE_TO.finditer(text):
+        before = text[:m.start()]
+        if before and not known(m.start()):
+            word = word_before(m.start()) or re.split(r'[\s、。]', before)[-1]
+            if word:
+                return word
+    for m in _RE_NI.finditer(text):
+        word = word_before(m.start())
+        if word and not known(m.start()) and not _NOT_PLACES.fullmatch(word):
+            return word
+    for m in _RE_AND.finditer(text):  # すぐ後ろが登録済みの場所なら、手前も行き先のはず
+        word = word_before(m.start())
+        if (word and m.end() in starts and not known(m.start())
+                and not _NOT_PLACES.fullmatch(word)):
+            return word
+    return None
+
+
 def keyword_plan(text, places):
     """LLM を使わない簡易な解釈。(場所 id の並び, 返事) を返す.
 
     扱えるもの: 場所の名前、柱の番号と方角、「N往復」「N周」「柱Nの周り」
     「奇数番/偶数番/全部の柱」。
-    読み違えて走らないよう、否定を含む指示と、存在しない柱の番号は断る。
+    読み違えて走らないよう、否定を含む指示、存在しない柱の番号、登録されていない行き先らしい
+    言葉を含む指示は断る。
     """
     text = _normalize(text)
     if _RE_NEGATIVE.search(text):
@@ -148,7 +199,11 @@ def keyword_plan(text, places):
         if unknown:
             return [], '柱' + '、柱'.join(map(str, unknown)) + ' はありません。'
 
-    events = [(f[0], f[2], f[3]) for f in _find_stops(text, places, defaults)]
+    found = _find_stops(text, places, defaults)
+    word = _unknown_word(text, found)
+    if word:
+        return [], f'「{word}」は登録されていない行き先です。「一覧」で行ける場所を確認できます。'
+    events = [(f[0], f[2], f[3]) for f in found]
     events += [(m.start(), 'round_trip', _count(m.group(1))) for m in _RE_ROUND_TRIP.finditer(text)]
     events += [(m.start(), 'lap', _count(m.group(1))) for m in _RE_LAP.finditer(text)]
     events.sort(key=lambda e: e[0])

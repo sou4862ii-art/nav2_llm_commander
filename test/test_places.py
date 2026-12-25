@@ -85,6 +85,33 @@ def test_refuses_unknown_pillar_negative_and_too_long():
     assert '柱10' in interpret('柱10の東へ行って', places)['reply']
 
 
+def test_refuses_unknown_words_instead_of_skipping_them():
+    _, places = load_places(YAML)
+    for text, word in (('倉庫に寄ってから北側へ行って', '倉庫'), ('北側に寄ってから倉庫へ行って', '倉庫'),
+                       ('台所と北側へ行って', '台所'), ('北側と台所へ行って', '台所'),
+                       ('倉庫、北側の順に行って', '倉庫'), ('北側へ行ってから会議室まで行って', '会議室'),
+                       ('だいどころへ寄って北側へ', 'だいどころ'), ('キッチンへ行って入口に戻って', 'キッチン'),
+                       ('北東へ行って', '北東'), ('一番北東の柱の外側へ行って', '北東'),
+                       ('柱5の隣へ行ってから入口へ', '隣')):
+        route, reply = keyword_plan(text, places)
+        assert route == [] and f'「{word}」' in reply, (text, route, reply)
+
+
+def test_natural_phrases_are_not_refused():
+    _, places = load_places(YAML)
+    lap = [f'pillar5_{s}' for s in ('west', 'north', 'east', 'south', 'west')]
+    for text, expected in (
+            ('早めに北側へ行って', ['north']), ('まず北側へ、次に東側へ、最後に入口へ戻って', ['north', 'east', 'home']),
+            ('急いで奥まで行って', ['east']), ('北側の方へ行って', ['north']), ('一番奥へ行って', ['east']),
+            ('柱1の東、柱4の東、柱7の東の順に行って', ['pillar1_east', 'pillar4_east', 'pillar7_east']),
+            ('奥まで行って、真ん中に寄ってから帰ってきて', ['east', 'center', 'home']),
+            ('柱３の東側へ行ってから元の場所に戻って', ['pillar3_east', 'home']),
+            ('南北を2往復して', ['south', 'north', 'south', 'north']),
+            ('了解、北側へ行って', ['north']), ('先に北側に行って、それから中央まで来て', ['north', 'center']),
+            ('柱5の周りへ行って', lap), ('番号順に行って、奇数番の柱へ', [f'pillar{n}_west' for n in (1, 3, 5, 7, 9)])):
+        assert keyword_plan(text, places)[0] == expected, (text, keyword_plan(text, places))
+
+
 if __name__ == '__main__':
     tests = [v for k, v in sorted(globals().items()) if k.startswith('test_')]
     for t in tests:
