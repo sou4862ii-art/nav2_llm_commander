@@ -99,6 +99,28 @@ def test_llm_rejects_unknown_place():
     raise AssertionError('未登録の場所が通ってしまった')
 
 
+def test_unknown_place_does_not_fall_back_to_keyword():
+    # 「倉庫」が未登録のとき、簡易な解釈に切り替えて北側だけへ走り出さないこと
+    http = fake_openai('{"route": ["warehouse", "north"], "reply": "倉庫のあと北側へ行きます"}')
+    history = []
+    result = interpret('倉庫に寄ってから北側へ行って', PLACES, OPENAI, 'sk-proj-test', http=http,
+                       history=history)
+    assert result['route'] == [] and result['source'] == 'openai:gpt-9-mini'
+    assert 'warehouse' in result['reply'] and '倉庫のあと' not in result['reply']
+    assert history == [('倉庫に寄ってから北側へ行って', [], result['reply'])]
+
+
+def test_too_long_route_is_refused_not_cut():
+    def reply(n):
+        ids = ', '.join(['"north"', '"east"'][i % 2] for i in range(n))
+        return fake_openai('{"route": [' + ids + '], "reply": "往復します"}')
+
+    ok = interpret('10往復', PLACES, OPENAI, 'sk-proj-test', http=reply(20))
+    assert len(ok['route']) == 20
+    ng = interpret('10往復半', PLACES, OPENAI, 'sk-proj-test', http=reply(21))
+    assert ng['route'] == [] and '21' in ng['reply'] and '上限' in ng['reply']
+
+
 def test_interpret_falls_back_to_keyword():
     http = fake_openai('')
     result = interpret('北へ', PLACES, OPENAI, 'sk-proj-test', http=http)

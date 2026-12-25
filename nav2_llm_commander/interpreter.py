@@ -6,6 +6,7 @@ ROS には依存しない。LLM を使う方法(Claude API または OpenAI API)
 安全のための設計:
 - LLM に返させるのは「登録済みの場所 id の並び」だけで、座標や速度は扱わせない。
 - 返ってきた id は必ず登録済みの一覧と照合し、未登録のものが混じれば全体を破棄する。
+- 破棄した指示と、上限を超える指示では走らせない。簡易版に切り替えて一部だけ走ることも避ける。
 """
 import json
 import os
@@ -39,6 +40,18 @@ _model_cache = {}
 
 class InterpretError(Exception):
     """指示を場所の並びに変換できなかった."""
+
+
+class RouteRejected(InterpretError):
+    """LLM は答えたが、その並びでは走らせられない(未登録の場所、上限超え)."""
+
+    def __init__(self, message, model):
+        super().__init__(message)
+        self.model = model
+
+
+def _too_long(count):
+    return f'訪れる場所が {count} か所になり、上限の {MAX_ROUTE} か所を超えています。'
 
 
 # ---------------------------------------------------------------- 簡易版(LLM なし)
@@ -163,7 +176,7 @@ def keyword_plan(text, places):
     if not route:
         return [], '行き先を読み取れませんでした。「一覧」で行ける場所を確認できます。'
     if len(route) > MAX_ROUTE:
-        return [], f'訪れる場所が {len(route)} か所になり、上限の {MAX_ROUTE} か所を超えています。'
+        return [], _too_long(len(route))
     return route, ''
 
 
@@ -282,7 +295,7 @@ def _system_prompt(places):
         '- 自分が直前に聞き返していた場合は、利用者の返事をその質問への答えとして解釈する。'
         '例: 柱3の北側か東側かを聞いた後の「北側」は pillar3_north。\n'
         '- 「行かない」「以外」など、避けるよう言われた場所は route に入れない。\n'
-        f'- route は最大 {MAX_ROUTE} 件。\n'
+        f'- route は最大 {MAX_ROUTE} 件。超える場合は途中で切らず、route を空にして reply で伝える。\n'
         '- 座標、速度、その他の制御値は出力しない。'
     )
 
@@ -314,7 +327,10 @@ def _history_messages(history):
 
 
 def llm_route(text, places, provider, api_key, model='auto', http=_http_json, history=None):
-    """LLM に指示を渡し、(場所 id の並び, 返事, 使ったモデル) を返す."""
+    """LLM に指示を渡し、(場所 id の並び, 返事, 使ったモデル) を返す.
+
+    並びに未登録の場所が混じる場合と、上限を超える場合は RouteRejected を送出する。
+    """
     if model in ('', 'auto', None):
         model = pick_model(provider, api_key, http)
     messages = _history_messages(history) + [{'role': 'user', 'content': text}]
@@ -331,8 +347,12 @@ def llm_route(text, places, provider, api_key, model='auto', http=_http_json, hi
         raise InterpretError('route が文字列のリストではありません')
     unknown = [r for r in route if r not in places]
     if unknown:
-        raise InterpretError(f'未登録の場所が返されました: {unknown}')
-    return route[:MAX_ROUTE], str(obj.get('reply', '')), model
+        names = '、'.join(dict.fromkeys(unknown))
+        raise RouteRejected(f'登録されていない場所({names})が含まれていたため、走行しません。'
+                            '「一覧」で行ける場所を確認できます。', model)
+    if len(route) > MAX_ROUTE:
+        raise RouteRejected(_too_long(len(route)), model)
+    return route, str(obj.get('reply', '')), model
 
 
 def interpret(text, places, provider=None, api_key='', model='auto', http=_http_json,
@@ -342,13 +362,20 @@ def interpret(text, places, provider=None, api_key='', model='auto', http=_http_
     history にリストを渡すと、直前のやり取りを踏まえて解釈し、今回の分を書き足す
     (LLM を使うときだけ)。LLM が聞き返したときに、続けて答えられるようにするため。
 
+    簡易版に切り替えるのは、LLM から使える答えを得られなかったときだけ。LLM の答えを
+    安全のために退けたとき(RouteRejected)は、切り替えずに理由を返す。
+
     戻り値は {'route': [...], 'reply': str, 'source': str, 'note': str} の辞書。
     source は '<provider>:<モデル名>' または 'keyword'。
     """
     note = ''
     if provider and api_key:
         try:
-            route, reply, used = llm_route(text, places, provider, api_key, model, http, history)
+            try:
+                route, reply, used = llm_route(
+                    text, places, provider, api_key, model, http, history)
+            except RouteRejected as e:
+                route, reply, used = [], str(e), e.model
             if history is not None:
                 history.append((text, route, reply))
                 del history[:-MAX_HISTORY]

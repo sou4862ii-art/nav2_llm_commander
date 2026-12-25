@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>nav2_llm_commander</name>
-  <version>0.4.0</version>
+  <version>0.4.1</version>
   <description>自然文の指示をLLMで場所の並びに変換し、Nav2でロボットを走らせるデモ</description>
   <maintainer email="285367716+sou4862ii-art@users.noreply.github.com">sou4862ii-art</maintainer>
   <license>MIT</license>
